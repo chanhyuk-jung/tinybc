@@ -7,4 +7,21 @@ name = "tinybc"
 description = "tiny behavior cloning baselines"
 dynamic = ["version"]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "numpy",
+]
+
+[project.optional-dependencies]
+record = [
+    "optree",
+    "zarr>=3.2.0",
+    "imagecodecs[all]",
+]
+
+dev = [
+    "pytest",
+]
+
+all = [
+    "tinybc[record]"
+]
