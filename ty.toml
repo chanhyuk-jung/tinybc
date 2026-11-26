@@ -1,0 +1,6 @@
+[analysis]
+allowed-unresolved-imports = ["Boost.Python"]
+
+[environment]
+extra-paths = ["stubs"]
+python-version = "3.12"

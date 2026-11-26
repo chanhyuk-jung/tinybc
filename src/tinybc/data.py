@@ -1,4 +1,5 @@
 import base64
+import itertools
 import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
@@ -33,7 +34,7 @@ class Array:
         self.shape = (0, *self.shape)
 
         if self.chunks == "auto":
-            self.chunks = (1, *self.shape)
+            self.chunks = (1, *self.shape[1:])
 
         else:
             self.chunks = self._extend_shape(self.chunks)
@@ -104,15 +105,26 @@ class ZarrStore(Store):
                 base64.b64decode(cast(str, self.group.attrs["treespec"]))
             )
 
+            names = treespec_names(self.treespec)
+
+            leaves = [self.group.get_array(name) for name in names]
+            self.arrays = optree.tree_unflatten(self.treespec, leaves)
+
         else:
             self.treespec = None
+            self.arrays = None
 
-            self.group.update_attributes({"length": 0, "episode_ends": []})
+            self.group.update_attributes({"episode_ends": []})
 
-        self.length = cast(int, self.group.attrs["length"])
+        if len(self.episode_ends) > 0:
+            self.length = self.episode_ends[-1]
+        else:
+            self.length = 0
 
-    def create(self, args: Any):
+    def create(self, args: Any) -> None:
         leaves, treespec = optree.tree_flatten(args)
+        self.treespec = treespec
+
         names = treespec_names(treespec)
 
         array_leaves = []
@@ -120,36 +132,85 @@ class ZarrStore(Store):
             z = self.group.create_array(name, **vars(rest))
             array_leaves.append(z)
 
+        self.arrays = optree.tree_unflatten(treespec, array_leaves)
+
         self.group.update_attributes(
             {"treespec": base64.b64encode(pickle.dumps(treespec)).decode("ascii")}
         )
 
     def add(self, pair: Any) -> None:
-        leaves, treespec = optree.tree_flatten(pair)
+        if self.treespec is not None:
+            leaves = optree.tree_leaves(pair)
+            names = treespec_names(self.treespec)
 
-        if self.treespec is None:
-            self.treespec = treespec
+            for name, x in zip(names, leaves):
+                z = self.group.get_array(name)
+                z.append(x[None, ...])
 
-        elif treespec != self.treespec:
-            raise ValueError
+            self.length += 1
 
-        names = treespec_names(treespec)
+    def write_episode(self, episode: Any) -> None:
+        for batch in itertools.batched(episode, 512):
+            if self.treespec is not None:
+                names = treespec_names(self.treespec)
 
-        for name, x in zip(names, leaves):
-            z = self.group.get_array(name)
-            z.append(x[None, ...])
+                stacks = []
 
-        self.length += 1
+                for pair in batch:
+                    leaves = optree.tree_leaves(pair)
 
-    def mark(self) -> None:
+                    for i, x in enumerate(leaves):
+                        if len(stacks) < (i + 1):
+                            stacks.append([])
+
+                        stacks[i].append(x)
+
+                stacks = [np.stack(stack) for stack in stacks]
+
+                batch = optree.tree_unflatten(self.treespec, stacks)
+                leaves = optree.tree_leaves(batch)
+
+                for name, x in zip(names, leaves):
+                    z = self.group.get_array(name)
+                    z.append(x)
+
+                self.length += x.shape[0]
+
+    @property
+    def episode_ends(self):
         ends = cast(list[int], self.group.attrs["episode_ends"])
-        ends.append(self.length)
+        return ends
 
+    @episode_ends.setter
+    def episode_ends(self, ends: list[int]):
         self.group.update_attributes({"episode_ends": ends})
 
-    def iter(self):
-        if self.treespec is None:
+    def mark(self) -> None:
+        ends = self.episode_ends
+
+        if len(ends) == 0:
             return
+
+        if self.length > ends[-1]:
+            ends.append(self.length)
+
+            self.episode_ends = ends
+
+    def prune(self) -> None:
+        if self.treespec is not None and len(self.episode_ends) > 0:
+            names = treespec_names(self.treespec)
+
+            length = self.episode_ends[-1]
+
+            for name in names:
+                z = self.group.get_array(name)
+                z.resize((length, *z.shape[1:]))
+
+            self.length = length
+
+    def __getitem__(self, index: int | slice):
+        if self.treespec is None:
+            raise IndexError
 
         names = treespec_names(self.treespec)
 
@@ -160,16 +221,11 @@ class ZarrStore(Store):
 
         arrays = optree.tree_unflatten(self.treespec, leaves)
 
-        for i in range(self.length):
-            yield optree.tree_map(lambda z, i=i: z[i], arrays)
+        return optree.tree_map(lambda z: z[index], arrays)
 
+    def __len__(self):
+        return self.length
 
-class Recorder:
-    def __init__(self, store: Store):
-        self.store = store
-
-    def add_episodes(self, pairs):
-        for pair in pairs:
-            self.store.add(pair)
-
-        self.store.mark()
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]

@@ -1,6 +1,6 @@
 import numpy as np
-from imagecodecs import webp_decode, webp_encode
-from imagecodecs.zarr import Webp
+from imagecodecs import jpeg_decode, jpeg_encode
+from imagecodecs.zarr import Jpeg
 from numpy.typing import NDArray
 from zarr.storage import MemoryStore
 
@@ -26,9 +26,9 @@ def test_zarrstore():
     img = Image(
         shape=(48, 64, 3),
         dtype=np.uint8,
-        chunks=(1, 4),
+        chunks=(1,),
         shards=(4, 96),
-        serializer=Webp(level=90),
+        serializer=Jpeg(),
     )
 
     store = ZarrStore(
@@ -37,8 +37,13 @@ def test_zarrstore():
 
     store.create(
         {
-            "obs": {"qpos": arr, "images": {"wrist": img}},
-            "actions": {"qpos": arr},
+            "obs": {
+                "qpos": arr,
+                "images": [
+                    img,
+                ],
+            },
+            "actions": {"qpos": (arr,)},
         }
     )
 
@@ -49,22 +54,25 @@ def test_zarrstore():
             img = random_image(height=48, width=64)
 
             pair = {
-                "obs": {"qpos": x, "images": {"wrist": img}},
-                "actions": {"qpos": x},
+                "obs": {
+                    "qpos": x,
+                    "images": [
+                        img,
+                    ],
+                },
+                "actions": {"qpos": (x,)},
             }
 
             store.add(pair)
-
             episodes.append(pair)
 
         store.mark()
 
-    for data, desired in zip(store.iter(), episodes):
-        np.testing.assert_allclose(data["obs"]["qpos"], desired["obs"]["qpos"])
+    for data, desired in zip(store, episodes):
+        np.testing.assert_allclose(data["obs"]["qpos"][0], desired["obs"]["qpos"][0])
 
-        img = desired["obs"]["images"]["wrist"]
-        img = webp_decode(webp_encode(img, level=90))
-
-        np.testing.assert_allclose(data["obs"]["images"]["wrist"], img)
+        img = desired["obs"]["images"][0]
+        img = jpeg_decode(jpeg_encode(img))
+        np.testing.assert_allclose(data["obs"]["images"][0], img)
 
         np.testing.assert_allclose(data["actions"]["qpos"], desired["actions"]["qpos"])

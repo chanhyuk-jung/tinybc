@@ -1,0 +1,236 @@
+import asyncio
+import json
+from collections import deque
+
+import numpy as np
+import websockets
+from imagecodecs.zarr import Jpeg
+from numpy.typing import NDArray
+from scipy.spatial.transform import Rotation as R
+from websockets.asyncio.server import ServerConnection
+
+from tinybc.data import Array, Image, ZarrStore
+from tinybc.followers import SingleFollower
+from tinybc.robots.piper import Piper
+from tinybc.robots.solvers import DynamicsSolver
+
+CLIENTS = set()
+
+
+def to_robot_frame(m: NDArray) -> NDArray[np.float64]:
+    x, y, z = m[:3, -1]
+    m[:3, -1] = np.array([-z, -x, y])
+
+    A = np.array(
+        [
+            [0, -1, 0],
+            [-1, 0, 0],
+            [0, 0, -1],
+        ]
+    ).T
+
+    m[:3, :3] = A.T @ m[:3, :3] @ A
+
+    return m
+
+
+def inverse_frame(m):
+    r = m[:3, :3]
+    t = m[:3, -1]
+
+    m[:3, -1] = -r.T @ t
+    m[:3, :3] = r.T
+
+    return m
+
+
+def parse_pose(pose):
+    position = pose["position"]
+    quaternion = pose["quaternion"]
+
+    frame = np.eye(4)
+    frame[:3, -1] = position
+    frame[:3, :3] = R.from_quat(quaternion).as_matrix()
+
+    dframe = np.zeros((4, 4))
+
+    if "velocity" in pose:
+        dframe[:3, -1] = pose["velocity"]
+        dframe[3, -1] = 1
+
+    if "angular_velocity" in pose:
+        dframe[:3, :3] = R.from_euler("xyz", pose["angular_velocity"]).as_matrix()
+
+    return frame, dframe
+
+
+def cli(
+    wrist: int,
+    top: int,
+    path: str,
+    can: str = "can0",
+    name: str = "piper",
+    hz: int = 90,
+    iters: int = 1,
+    port: int = 8765,
+):
+    piper = Piper(can, name, hz=200)
+    follower = SingleFollower(hz, piper, wrist, top)
+
+    zarr_store = ZarrStore(path)
+
+    if zarr_store.treespec is None:
+        zarr_store.create(
+            {
+                "info": {
+                    "dt": Array(
+                        (1,),
+                        np.float64,
+                        chunks=(1024,),
+                        shards=(8192,),
+                    ),
+                },
+                "obs": {
+                    "qpos": Array((7,), np.float64, shards=(1024,)),
+                    "qvel": Array((7,), np.float64, shards=(1024,)),
+                    "images": {
+                        "wrist": Image(
+                            (480, 640, 3),
+                            np.uint8,
+                            serializer=Jpeg(level=95),
+                            shards=(64,),
+                        ),
+                        "top": Image(
+                            (480, 640, 3),
+                            np.uint8,
+                            serializer=Jpeg(level=95),
+                            shards=(64,),
+                        ),
+                    },
+                },
+                "actions": Array((7,), np.float64, shards=(1024,)),
+            }
+        )
+
+    episode = deque()
+
+    def record(fn):
+        def wrapper(qpos, dt):
+            obs, info = fn(qpos, dt)
+
+            sample = {
+                "actions": qpos,
+                "obs": obs,
+                "info": {"dt": np.array([info["dt"]])},
+            }
+
+            episode.append(sample)
+
+            return obs, info
+
+        return wrapper
+
+    follower.step = record(follower.step)
+    follower.start_thread()
+
+    piper.move_to_home()
+
+    solver = DynamicsSolver(
+        "piper", effector_name="gripper_tcp", rot_weight=0.05, iters=iters
+    )
+
+    async def handler(websocket: ServerConnection):
+        nonlocal episode
+
+        CLIENTS.add(websocket)
+
+        anchor = np.eye(4)
+        robot_frame = np.eye(4)
+
+        async for message in websocket:
+            data = json.loads(message)
+
+            if "type" not in data:
+                continue
+
+            if data["type"] == "ping":
+                continue
+
+            if data["type"] == "start":
+                states = piper.read_states()
+
+                solver.set_qpos(states["qpos"])
+                solver.set_qvel(states["qvel"])
+
+                robot_frame = solver.forward()
+
+                frame, _ = parse_pose(data["right"])
+                anchor = to_robot_frame(frame)
+
+                follower.resume()
+
+            elif data["type"] == "record":
+                if "right" not in data:
+                    continue
+
+                pose = data["right"]
+
+                frame, dframe = parse_pose(pose)
+                frame = to_robot_frame(frame)
+
+                if dframe[3, -1] == 1:
+                    dframe = to_robot_frame(dframe)
+                    vel = dframe[:3, -1]
+                else:
+                    vel = None
+
+                frame[:3, -1] = frame[:3, -1] - anchor[:3, -1] + robot_frame[:3, -1]
+                frame[:3, :3] = robot_frame[:3, :3] @ anchor[:3, :3].T @ frame[:3, :3]
+
+                qpos = solver.inverse(frame, vel=vel, dt=data["delta"])
+                trigger = data["right"]["trigger"]["value"]
+
+                actions = np.append(qpos, trigger)
+
+                follower.append(actions, dt=data["delta"])
+
+            elif data["type"] == "save":
+                follower.pause()
+
+                zarr_store.write_episode(episode)
+
+                episode.clear()
+                piper.move_to_home()
+
+                await websocket.send(json.dumps({"type": "saved"}))
+
+            elif data["type"] == "cancel":
+                follower.pause()
+
+                episode.clear()
+                piper.move_to_home()
+
+                await websocket.send(json.dumps({"type": "canceled"}))
+
+        CLIENTS.discard(websocket)
+
+    stop_request = asyncio.Event()
+
+    async def serve():
+        async with await websockets.serve(handler, "0.0.0.0", port):
+            print(f"Server running on ws://0.0.0.0:{port}")
+
+            await stop_request.wait()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        follower.stop_thread()
+
+        stop_request.set()
+
+
+if __name__ == "__main__":
+    import tyro
+
+    tyro.cli(cli)
