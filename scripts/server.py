@@ -70,12 +70,12 @@ def cli(
     path: str,
     can: str = "can0",
     name: str = "piper",
-    hz: int = 90,
     iters: int = 1,
+    hz: int = 30,
     port: int = 8765,
 ):
     piper = Piper(can, name, hz=200)
-    follower = SingleFollower(hz, piper, wrist, top)
+    follower = SingleFollower(piper, wrist, top, hz=hz)
 
     zarr_store = ZarrStore(path)
 
@@ -144,6 +144,8 @@ def cli(
 
         CLIENTS.add(websocket)
 
+        state = "waiting"
+
         anchor = np.eye(4)
         robot_frame = np.eye(4)
 
@@ -155,6 +157,24 @@ def cli(
 
             if data["type"] == "ping":
                 continue
+
+            event = data["type"]
+
+            if event == "init":
+                follower.update_interval(1 / data["hz"])
+                state = "ready"
+
+            elif state == "ready" and event == "start":
+                state = "recording"
+
+            elif state == "recording":
+                if event == "save":
+                    state = "saving"
+
+                elif event == "cancel":
+                    state = "canceling"
+
+            await websocket.send(json.dumps({"type": "state", "state": state}))
 
             if data["type"] == "start":
                 states = piper.read_states()
@@ -202,7 +222,8 @@ def cli(
                 episode.clear()
                 piper.move_to_home()
 
-                await websocket.send(json.dumps({"type": "saved"}))
+                state = "ready"
+                await websocket.send(json.dumps({"type": "state", "state": state}))
 
             elif data["type"] == "cancel":
                 follower.pause()
@@ -210,7 +231,8 @@ def cli(
                 episode.clear()
                 piper.move_to_home()
 
-                await websocket.send(json.dumps({"type": "canceled"}))
+                state = "ready"
+                await websocket.send(json.dumps({"type": "state", "state": state}))
 
         CLIENTS.discard(websocket)
 

@@ -1,22 +1,52 @@
 import * as THREE from "three";
 import { XRButton } from "three/addons/webxr/XRButton.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { ReconnectingWebSocket } from "./socket.js";
 
-let action = "idle";
-let state = "idling";
+let prev_action;
+let action;
+
+let state;
+
+let frameRate;
+
 let prev_time = performance.now();
+
+let pingInterval;
 
 // Websocket
 
+function connect(wsUri) {
+  const websocket = new WebSocket(wsUri);
+
+  websocket.addEventListener("open", () => {
+    websocket.send(JSON.stringify({ type: "init", hz: frameRate }));
+
+    pingInterval = setInterval(() => {
+      if (state === "ready") {
+        websocket.send(
+          JSON.stringify({ type: "ping", time: performance.timeOrigin + performance.now() }),
+        );
+      }
+    }, 1000);
+  });
+
+  websocket.addEventListener("close", () => {
+    clearInterval(pingInterval);
+  });
+
+  websocket.addEventListener("message", (event) => {
+    const message = JSON.parse(event.data);
+
+    if (message["type"] == "state") {
+      state = message["state"];
+    }
+  });
+
+  return websocket;
+}
+
 const wsUri = `ws://${window.location.hostname}:8765`;
-const websocket = new ReconnectingWebSocket(wsUri);
-
-websocket.addEventListener("message", (event) => {
-  const message = JSON.parse(event.data);
-
-  action = message["type"];
-});
+let websocket;
 
 // Renderer
 
@@ -30,16 +60,35 @@ document.body.appendChild(XRButton.createButton(renderer));
 
 renderer.xr.addEventListener("sessionstart", () => {
   const session = renderer.xr.getSession();
+  session.addEventListener("visibilitychange", onVisibilityChange);
 
-  session.addEventListener("visibilitychange", (event) => {
-    if (event.session.visibilityState === "hidden") {
-      websocket.close(1000, "hidden");
-    } else if (event.session.visibilityState === "visible") {
-      websocket.attempt = 0;
-      websocket.connect();
-    }
-  });
+  frameRate = session.frameRate;
+
+  websocket = connect(wsUri);
 });
+
+renderer.xr.addEventListener("sessionend", () => {
+  websocket.close(1000, "end");
+});
+
+function onVisibilityChange(event) {
+  switch (event.session.visibilityState) {
+    case "visible":
+      frameRate = event.session.framerRate;
+
+      websocket = connect(wsUri);
+
+    case "visibile-blurred":
+      websocket.close(1000, "blurred");
+      state = null;
+      action = null;
+
+    case "hidden":
+      websocket.close(1000, "hidden");
+      state = null;
+      action = null;
+  }
+}
 
 function resizeRendererToDisplaySize(renderer) {
   const canvas = renderer.domElement;
@@ -83,10 +132,13 @@ const controller1 = addController(1);
 
 function addController(index) {
   const controller = renderer.xr.getController(index);
+
   controller.addEventListener("connected", onConnected);
   controller.addEventListener("disconnected", onDisconnected);
+
   controller.addEventListener("squeezestart", onSqueezeStart);
   controller.addEventListener("squeezeend", onSqueezeEnd);
+
   controller.userData.inputSource = null;
   scene.add(controller);
 
@@ -102,7 +154,7 @@ function onDisconnected() {
 }
 
 function onSqueezeStart() {
-  if (state === "idling") {
+  if (state === "ready") {
     action = "start";
   }
 }
@@ -141,8 +193,6 @@ function getPose(controller) {
   return { pose, hand };
 }
 
-renderer.setAnimationLoop(animate);
-
 function handleController(controller, message) {
   const inputSource = controller.userData.inputSource;
 
@@ -177,45 +227,25 @@ function handleController(controller, message) {
 function update(time) {
   let message = {
     time: (performance.timeOrigin + time) * 0.001,
+    delta: (time - prev_time) * 0.001,
   };
 
-  const hasController = controller0.visible || controller1.visible;
-
-  if (hasController) {
-    handleController(controller0, message);
-    handleController(controller1, message);
+  if (state === "recording" && prev_action === "start") {
+    action = "record";
   }
 
-  if (state === "idling" && action === "start") {
-    state = "recording";
-    message["type"] = "start";
-  } else if (state === "recording") {
-    if (action === "save") {
-      state = "saving";
-      message["type"] = "save";
-    } else if (action === "cancel") {
-      state = "canceling";
-      message["type"] = "cancel";
-    } else {
-      message["type"] = "record";
-    }
-  } else if (state === "saving" && action === "saved") {
-    state = "idling";
-  } else if (state === "canceling" && action === "canceled") {
-    state = "idling";
-  }
+  handleController(controller0, message);
+  handleController(controller1, message);
 
-  const shouldSend = "type" in message;
+  message["type"] = action;
 
-  if (shouldSend) {
-    if (message["type"] === "record") {
-      message["delta"] = (time - prev_time) * 0.001;
-    }
-
+  const shouldSend = prev_action !== action || (action === "record" && action !== null);
+  if (websocket?.readyState === WebSocket.OPEN && shouldSend) {
     websocket.send(JSON.stringify(message));
   }
 
   prev_time = time;
+  prev_action = action;
 }
 
 function animate(time) {
@@ -231,3 +261,5 @@ function animate(time) {
 
   renderer.render(scene, camera);
 }
+
+renderer.setAnimationLoop(animate);

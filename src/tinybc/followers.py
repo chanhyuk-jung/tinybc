@@ -78,6 +78,9 @@ class Follower(ABC, Thread):
     def stop_thread(self):
         self.stop()
 
+    def update_interval(self, interval):
+        self.interval = interval
+
     @abstractmethod
     def step(self, qpos, dt: float) -> dict:
         pass
@@ -90,20 +93,19 @@ class Follower(ABC, Thread):
 class SingleFollower(Follower):
     def __init__(
         self,
-        hz: int,
         robot: Robot,
         wrist,
         top,
-        fps: int = 30,
+        hz: int = 30,
     ):
         super().__init__(1 / hz)
 
         self.robot = robot
 
-        wrist_cap = open_camera(wrist, fps=fps)
+        wrist_cap = open_camera(wrist)
         self.wrist_cam = CameraThread(wrist_cap)
 
-        top_cap = open_camera(top, fps=fps)
+        top_cap = open_camera(top)
         self.top_cam = CameraThread(top_cap)
 
         self.latest_obs = None
