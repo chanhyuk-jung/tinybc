@@ -1,4 +1,3 @@
-from abc import ABC, abstractmethod
 from collections import deque
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -7,17 +6,21 @@ from .robots import Robot
 from .robots.cameras import CameraThread, open_camera
 
 
-class Follower(ABC, Thread):
-    def __init__(self, interval):
+class Follower(Thread):
+    def __init__(self, robot: Robot, hz):
         super().__init__()
 
+        self.robot = robot
+        self.latest_obs = None
+
+        self.cameras = {}
         self.stop_event = Event()
-        self.interval = interval
+        self.resume_event = Event()
+
+        self.interval = 1 / hz
         self.missed = 0
 
         self.lock = Lock()
-
-        self.resume_event = Event()
 
         self.q = deque(maxlen=1)
         self.previous_call = monotonic()
@@ -54,169 +57,73 @@ class Follower(ABC, Thread):
                 self.stop_event.wait(next_call_time)
 
     def append(self, qpos, dt):
-        with self.lock:
-            self.q.append((qpos, dt))
+        if not self.resume_event.is_set():
+            self.previous_call = monotonic() - self.interval
+            self.resume_event.set()
 
-    def resume(self):
-        self.previous_call = monotonic()
-        self.resume_event.set()
+        self.q.append((qpos, dt))
 
     def pause(self):
-        with self.lock:
-            self.q.clear()
-            self.qpos = None
-
         self.resume_event.clear()
 
-    def stop(self):
+        with self.lock:
+            if len(self.q) > 0:
+                self.q.clear()
+
+            self.qpos = None
+
+        self.reset()
+
+    def start_thread(self):
+        self.daemon = True
+
+        for cam in self.cameras.values():
+            cam.start_thread()
+
+        self.start()
+
+    def stop_thread(self):
         self.stop_event.set()
 
-    def start_thread(self):
-        self.daemon = True
-        self.start()
+        for cam in self.cameras.values():
+            cam.stop_thread()
 
-    def stop_thread(self):
-        self.stop()
+    def update_hz(self, hz):
+        self.interval = 1 / hz
 
-    def update_interval(self, interval):
-        self.interval = interval
+    def add_camera(self, name, index):
+        cap = open_camera(index)
+        cam = CameraThread(cap)
 
-    @abstractmethod
-    def step(self, qpos, dt: float) -> dict:
-        pass
+        self.cameras[name] = cam
 
-    @abstractmethod
-    def reset(self) -> dict:
-        pass
+    def get_images(self):
+        images = {}
+        for name, cam in self.cameras.items():
+            images[name] = cam.latest_frame
 
-
-class SingleFollower(Follower):
-    def __init__(
-        self,
-        robot: Robot,
-        wrist,
-        top,
-        hz: int = 30,
-    ):
-        super().__init__(1 / hz)
-
-        self.robot = robot
-
-        wrist_cap = open_camera(wrist)
-        self.wrist_cam = CameraThread(wrist_cap)
-
-        top_cap = open_camera(top)
-        self.top_cam = CameraThread(top_cap)
-
-        self.latest_obs = None
-
-    def start_thread(self):
-        self.wrist_cam.start_thread()
-        self.top_cam.start_thread()
-
-        self.daemon = True
-        self.start()
-
-    def stop_thread(self):
-        self.pause()
-
-        self.wrist_cam.stop_thread()
-        self.top_cam.stop_thread()
-
-        self.robot.move_to_home()
+        return images
 
     def get_obs(self):
-        images = {
-            "top": self.top_cam.async_read(),
-            "wrist": self.wrist_cam.async_read(),
-        }
+        images = self.get_images()
+
+        obs = {}
+
+        if len(images) > 0:
+            obs["images"] = images
 
         states = self.robot.read_states()
+        obs.update(states)
 
-        obs = {"images": images, "qpos": states["qpos"], "qvel": states["qvel"]}
         return obs
 
     def step(self, qpos, dt):
         obs = self.get_obs()
 
         self.robot.move_joints(qpos, dt)
-        self.prev_qpos = qpos
 
         info = {"dt": dt}
         return obs, info
 
     def reset(self):
-        self.pause()
-
-        return self.get_obs(), {}
-
-
-class BimanualFollower(Follower):
-    def __init__(
-        self,
-        hz: int,
-        robot: Robot,
-        left,
-        right,
-        top,
-        fps: int = 30,
-    ):
-        super().__init__(1 / hz)
-
-        self.robot = robot
-
-        left_cap = open_camera(left, fps=fps)
-        self.left_cam = CameraThread(left_cap)
-
-        right_cap = open_camera(right, fps=fps)
-        self.right_cam = CameraThread(right_cap)
-
-        top_cap = open_camera(top, fps=fps)
-        self.top_cam = CameraThread(top_cap)
-
-        self.latest_obs = None
-
-    def start_thread(self):
-        self.left_cam.start_thread()
-        self.right_cam.start_thread()
-
-        self.top_cam.start_thread()
-
-        self.daemon = True
-        self.start()
-
-    def stop_thread(self):
-        self.pause()
-
-        self.left_cam.stop_thread()
-        self.right_cam.stop_thread()
-
-        self.top_cam.stop_thread()
-
         self.robot.move_to_home()
-
-    def get_obs(self):
-        images = {
-            "left": self.left_cam.async_read(),
-            "right": self.right_cam.async_read(),
-            "top": self.top_cam.async_read(),
-        }
-
-        states = self.robot.read_states()
-
-        obs = {"images": images, "qpos": states["qpos"], "qvel": states["qvel"]}
-        return obs
-
-    def step(self, qpos, dt):
-        obs = self.get_obs()
-
-        self.robot.move_joints(qpos, dt)
-        self.prev_qpos = qpos
-
-        info = {"dt": dt}
-        return obs, info
-
-    def reset(self):
-        self.pause()
-
-        return self.get_obs(), {}

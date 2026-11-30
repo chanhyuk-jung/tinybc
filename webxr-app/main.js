@@ -2,16 +2,12 @@ import * as THREE from "three";
 import { XRButton } from "three/addons/webxr/XRButton.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
-let prev_action;
-let action;
+let action = null;
+let state = null;
 
-let state;
-
-let frameRate;
+let frameRate = null;
 
 let prev_time = performance.now();
-
-let pingInterval;
 
 // Websocket
 
@@ -19,19 +15,9 @@ function connect(wsUri) {
   const websocket = new WebSocket(wsUri);
 
   websocket.addEventListener("open", () => {
-    websocket.send(JSON.stringify({ type: "init", hz: frameRate }));
-
-    pingInterval = setInterval(() => {
-      if (state === "ready") {
-        websocket.send(
-          JSON.stringify({ type: "ping", time: performance.timeOrigin + performance.now() }),
-        );
-      }
-    }, 1000);
-  });
-
-  websocket.addEventListener("close", () => {
-    clearInterval(pingInterval);
+    if (frameRate > 0) {
+      websocket.send(JSON.stringify({ type: "init", hz: frameRate }));
+    }
   });
 
   websocket.addEventListener("message", (event) => {
@@ -60,11 +46,13 @@ document.body.appendChild(XRButton.createButton(renderer));
 
 renderer.xr.addEventListener("sessionstart", () => {
   const session = renderer.xr.getSession();
-  session.addEventListener("visibilitychange", onVisibilityChange);
+  if (session !== null) {
+    session.addEventListener("visibilitychange", onVisibilityChange);
 
-  frameRate = session.frameRate;
+    frameRate = session.frameRate;
 
-  websocket = connect(wsUri);
+    websocket = connect(wsUri);
+  }
 });
 
 renderer.xr.addEventListener("sessionend", () => {
@@ -72,22 +60,32 @@ renderer.xr.addEventListener("sessionend", () => {
 });
 
 function onVisibilityChange(event) {
-  switch (event.session.visibilityState) {
+  const visibility = event.session.visibilityState;
+
+  switch (visibility) {
     case "visible":
-      frameRate = event.session.framerRate;
+      frameRate = event.session.frameRate;
 
       websocket = connect(wsUri);
+
+      break;
 
     case "visibile-blurred":
       websocket.close(1000, "blurred");
       state = null;
       action = null;
 
+      break;
+
     case "hidden":
       websocket.close(1000, "hidden");
       state = null;
       action = null;
+
+      break;
   }
+
+  console.log(visibility);
 }
 
 function resizeRendererToDisplaySize(renderer) {
@@ -199,16 +197,18 @@ function handleController(controller, message) {
   if (controller.visible) {
     const { pose, hand } = getPose(controller);
 
-    if (inputSource !== null) {
-      const trigger = inputSource.gamepad.buttons[0];
-      const aButton = inputSource.gamepad.buttons[4];
+    const gamepad = inputSource.gamepad;
+
+    if (gamepad !== null) {
+      const trigger = gamepad.buttons[0];
+      const aButton = gamepad.buttons[4];
 
       if (aButton.pressed && state === "recording") {
         action = "save";
       }
 
       if (state === "saving" || state === "canceling") {
-        const hapticActuators = inputSource.gamepad.hapticActuators;
+        const hapticActuators = gamepad.hapticActuators;
 
         const actuator = hapticActuators[0];
 
@@ -230,22 +230,21 @@ function update(time) {
     delta: (time - prev_time) * 0.001,
   };
 
-  if (state === "recording" && prev_action === "start") {
-    action = "record";
-  }
-
   handleController(controller0, message);
   handleController(controller1, message);
 
+  if (state === "recording" && action === null) {
+    action = "record";
+  }
+
   message["type"] = action;
 
-  const shouldSend = prev_action !== action || (action === "record" && action !== null);
-  if (websocket?.readyState === WebSocket.OPEN && shouldSend) {
+  if (websocket?.readyState === WebSocket.OPEN && (action !== null || action === "record")) {
     websocket.send(JSON.stringify(message));
   }
 
   prev_time = time;
-  prev_action = action;
+  action = null;
 }
 
 function animate(time) {

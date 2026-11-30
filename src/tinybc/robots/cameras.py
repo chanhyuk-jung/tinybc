@@ -69,9 +69,6 @@ class CameraThread(Thread):
 
         return frame
 
-    def async_read(self):
-        return self.latest_frame
-
     def start_thread(self):
         self.daemon = True
         self.start()

@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 from collections import deque
 
@@ -8,13 +9,12 @@ from imagecodecs.zarr import Jpeg
 from numpy.typing import NDArray
 from scipy.spatial.transform import Rotation as R
 from websockets.asyncio.server import ServerConnection
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from tinybc.data import Array, Image, ZarrStore
-from tinybc.followers import SingleFollower
+from tinybc.followers import Follower
 from tinybc.robots.piper import Piper
 from tinybc.robots.solvers import DynamicsSolver
-
-CLIENTS = set()
 
 
 def to_robot_frame(m: NDArray) -> NDArray[np.float64]:
@@ -64,6 +64,15 @@ def parse_pose(pose):
     return frame, dframe
 
 
+async def keepalive(websocket, ping_interval=20):
+    for ping in itertools.count():
+        await asyncio.sleep(ping_interval)
+        try:
+            await websocket.send(json.dumps({"ping": ping}))
+        except ConnectionClosed:
+            break
+
+
 def cli(
     wrist: int,
     top: int,
@@ -75,7 +84,10 @@ def cli(
     port: int = 8765,
 ):
     piper = Piper(can, name, hz=200)
-    follower = SingleFollower(piper, wrist, top, hz=hz)
+    follower = Follower(piper, hz=hz)
+
+    follower.add_camera("wrist", index=wrist)
+    follower.add_camera("top", index=top)
 
     zarr_store = ZarrStore(path)
 
@@ -139,102 +151,119 @@ def cli(
         "piper", effector_name="gripper_tcp", rot_weight=0.05, iters=iters
     )
 
-    async def handler(websocket: ServerConnection):
-        nonlocal episode
+    active = None
 
-        CLIENTS.add(websocket)
+    async def handler(websocket: ServerConnection):
+        nonlocal episode, active
 
         state = "waiting"
+
+        hand = None
 
         anchor = np.eye(4)
         robot_frame = np.eye(4)
 
-        async for message in websocket:
-            data = json.loads(message)
+        keepalive_task = asyncio.create_task(keepalive(websocket))
 
-            if "type" not in data:
-                continue
+        try:
+            async for message in websocket:
+                data = json.loads(message)
 
-            if data["type"] == "ping":
-                continue
+                event = data.get("type")
 
-            event = data["type"]
-
-            if event == "init":
-                follower.update_interval(1 / data["hz"])
-                state = "ready"
-
-            elif state == "ready" and event == "start":
-                state = "recording"
-
-            elif state == "recording":
-                if event == "save":
-                    state = "saving"
-
-                elif event == "cancel":
-                    state = "canceling"
-
-            await websocket.send(json.dumps({"type": "state", "state": state}))
-
-            if data["type"] == "start":
-                states = piper.read_states()
-
-                solver.set_qpos(states["qpos"])
-                solver.set_qvel(states["qvel"])
-
-                robot_frame = solver.forward()
-
-                frame, _ = parse_pose(data["right"])
-                anchor = to_robot_frame(frame)
-
-                follower.resume()
-
-            elif data["type"] == "record":
-                if "right" not in data:
+                if event == "ping":
                     continue
 
-                pose = data["right"]
+                if event == "init":
+                    follower.update_hz(data["hz"])
+                    state = "ready"
 
-                frame, dframe = parse_pose(pose)
-                frame = to_robot_frame(frame)
+                elif state == "ready" and event == "start" and active == None:
+                    if hand is None:
+                        if "right" in data:
+                            hand = "right"
+                        elif "left" in data:
+                            hand = "left"
 
-                if dframe[3, -1] == 1:
-                    dframe = to_robot_frame(dframe)
-                    vel = dframe[:3, -1]
-                else:
-                    vel = None
+                    if hand not in data:
+                        continue
 
-                frame[:3, -1] = frame[:3, -1] - anchor[:3, -1] + robot_frame[:3, -1]
-                frame[:3, :3] = robot_frame[:3, :3] @ anchor[:3, :3].T @ frame[:3, :3]
+                    state = "recording"
+                    active = websocket
 
-                qpos = solver.inverse(frame, vel=vel, dt=data["delta"])
-                trigger = data["right"]["trigger"]["value"]
+                elif state == "recording" and active == websocket:
+                    if hand not in data:
+                        continue
 
-                actions = np.append(qpos, trigger)
+                    if event == "save":
+                        state = "saving"
 
-                follower.append(actions, dt=data["delta"])
+                    elif event == "cancel":
+                        state = "canceling"
 
-            elif data["type"] == "save":
-                follower.pause()
-
-                zarr_store.write_episode(episode)
-
-                episode.clear()
-                piper.move_to_home()
-
-                state = "ready"
                 await websocket.send(json.dumps({"type": "state", "state": state}))
 
-            elif data["type"] == "cancel":
-                follower.pause()
+                if event == "start":
+                    states = piper.read_states()
 
-                episode.clear()
-                piper.move_to_home()
+                    solver.set_qpos(states["qpos"])
+                    solver.set_qvel(states["qvel"])
 
-                state = "ready"
-                await websocket.send(json.dumps({"type": "state", "state": state}))
+                    robot_frame = solver.forward()
 
-        CLIENTS.discard(websocket)
+                    frame, _ = parse_pose(data["right"])
+                    anchor = to_robot_frame(frame)
+
+                elif event == "record":
+                    pose = data["right"]
+
+                    frame, dframe = parse_pose(pose)
+                    frame = to_robot_frame(frame)
+
+                    if dframe[3, -1] == 1:
+                        dframe = to_robot_frame(dframe)
+                        vel = dframe[:3, -1]
+                    else:
+                        vel = None
+
+                    frame[:3, -1] = frame[:3, -1] - anchor[:3, -1] + robot_frame[:3, -1]
+                    frame[:3, :3] = (
+                        robot_frame[:3, :3] @ anchor[:3, :3].T @ frame[:3, :3]
+                    )
+
+                    qpos = solver.inverse(frame, vel=vel, dt=data["delta"])
+                    trigger = data["right"]["trigger"]["value"]
+
+                    actions = np.append(qpos, trigger)
+
+                    follower.append(actions, dt=data["delta"])
+
+                elif event == "save":
+                    follower.pause()
+
+                    zarr_store.write_episode(episode)
+                    episode.clear()
+
+                    state = "ready"
+                    await websocket.send(json.dumps({"type": "state", "state": state}))
+
+                    active = None
+
+                elif event == "cancel":
+                    follower.pause()
+                    episode.clear()
+
+                    state = "ready"
+                    await websocket.send(json.dumps({"type": "state", "state": state}))
+
+                    active = None
+
+        except ConnectionClosedError:
+            if active == websocket:
+                active = None
+
+        finally:
+            keepalive_task.cancel()
 
     stop_request = asyncio.Event()
 

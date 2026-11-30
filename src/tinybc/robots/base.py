@@ -7,7 +7,7 @@ class Robot(ABC):
         pass
 
     @abstractmethod
-    def move_joints(self, target_qpos, duration):
+    def move_joints(self, qpos, duration):
         pass
 
     @abstractmethod
