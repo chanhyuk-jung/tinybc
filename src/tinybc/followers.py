@@ -2,12 +2,12 @@ from collections import deque
 from threading import Event, Lock, Thread
 from time import monotonic
 
+from .cameras import CameraThread, open_camera
 from .robots import Robot
-from .robots.cameras import CameraThread, open_camera
 
 
 class Follower(Thread):
-    def __init__(self, robot: Robot, hz):
+    def __init__(self, robot: Robot, hz: int):
         super().__init__()
 
         self.robot = robot

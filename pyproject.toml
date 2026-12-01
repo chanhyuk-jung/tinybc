@@ -15,6 +15,7 @@ dependencies = [
     "optax",
     "tyro",
     "grain",
+    "rich",
 ]
 
 [project.optional-dependencies]
@@ -22,9 +23,12 @@ record = [
     "optree",
     "zarr>=3.2.0",
     "imagecodecs[all]",
+    "opencv-python-headless",
+]
+
+xr = [
     "placo",
     "scipy",
-    "opencv-python-headless",
 ]
 
 piper = [

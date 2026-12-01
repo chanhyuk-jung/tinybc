@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 
 class Robot(ABC):
     @abstractmethod
-    def move_to_home(self):
+    def read_states(self):
         pass
 
     @abstractmethod
@@ -11,5 +11,5 @@ class Robot(ABC):
         pass
 
     @abstractmethod
-    def read_states(self):
+    def move_to_home(self):
         pass

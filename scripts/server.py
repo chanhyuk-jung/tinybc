@@ -7,13 +7,16 @@ import numpy as np
 import websockets
 from imagecodecs.zarr import Jpeg
 from numpy.typing import NDArray
+from rich import box, print
+from rich.panel import Panel
+from rich.table import Table
 from scipy.spatial.transform import Rotation as R
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from tinybc.data import Array, Image, ZarrStore
 from tinybc.followers import Follower
-from tinybc.robots.piper import Piper
+from tinybc.robots.piper import BimanualPiper, Piper
 from tinybc.robots.solvers import DynamicsSolver
 
 
@@ -74,55 +77,72 @@ async def keepalive(websocket, ping_interval=20):
 
 
 def cli(
-    wrist: int,
-    top: int,
+    urdf: str,
+    task_frame: str,
+    cameras: list[tuple[str, int | str]],
     path: str,
-    can: str = "can0",
-    name: str = "piper",
+    name: str,
+    left: str | None = None,
+    right: str | None = None,
+    control_hz: int = 100,
     iters: int = 1,
-    hz: int = 30,
+    default_record_hz: int = 30,
     port: int = 8765,
 ):
-    piper = Piper(can, name, hz=200)
-    follower = Follower(piper, hz=hz)
+    if left is None:
+        robot = Piper(right, name, hz=control_hz)
 
-    follower.add_camera("wrist", index=wrist)
-    follower.add_camera("top", index=top)
+    else:
+        robot = BimanualPiper(left, right, name, hz=control_hz)
+
+    follower = Follower(robot, hz=default_record_hz)
+
+    if left is None and right is None:
+        raise ValueError
+
+    hands = []
+    if left is not None:
+        hands.append("left")
+
+    if right is not None:
+        hands.append("right")
+
+    for key, index in cameras:
+        follower.add_camera(key, index=index)
 
     zarr_store = ZarrStore(path)
 
     if zarr_store.treespec is None:
-        zarr_store.create(
-            {
-                "info": {
-                    "dt": Array(
-                        (1,),
-                        np.float64,
-                        chunks=(1024,),
-                        shards=(8192,),
-                    ),
-                },
-                "obs": {
-                    "qpos": Array((7,), np.float64, shards=(1024,)),
-                    "qvel": Array((7,), np.float64, shards=(1024,)),
-                    "images": {
-                        "wrist": Image(
-                            (480, 640, 3),
-                            np.uint8,
-                            serializer=Jpeg(level=95),
-                            shards=(64,),
-                        ),
-                        "top": Image(
-                            (480, 640, 3),
-                            np.uint8,
-                            serializer=Jpeg(level=95),
-                            shards=(64,),
-                        ),
-                    },
-                },
-                "actions": Array((7,), np.float64, shards=(1024,)),
-            }
-        )
+        treespec = {
+            "info": {
+                "dt": Array(
+                    (1,),
+                    np.float64,
+                    chunks=(1024,),
+                    shards=(8192,),
+                ),
+            },
+            "obs": {
+                "images": {},
+                "qpos": Array((7,), np.float64, shards=(1024,)),
+                "qvel": Array((7,), np.float64, shards=(1024,)),
+            },
+            "actions": Array((7,), np.float64, shards=(1024,)),
+        }
+
+        images = {}
+        for key, _ in cameras:
+            images[key] = Image(
+                (480, 640, 3),
+                np.uint8,
+                serializer=Jpeg(level=95),
+                shards=(64,),
+            )
+
+        if len(cameras) > 0:
+            treespec["obs"]["images"] = images
+
+        zarr_store.create(treespec)
 
     episode = deque()
 
@@ -145,11 +165,13 @@ def cli(
     follower.step = record(follower.step)
     follower.start_thread()
 
-    piper.move_to_home()
+    robot.move_to_home()
 
-    solver = DynamicsSolver(
-        "piper", effector_name="gripper_tcp", rot_weight=0.05, iters=iters
-    )
+    solvers = {}
+    for hand in hands:
+        solvers[hand] = DynamicsSolver(
+            urdf, effector_name=task_frame, rot_weight=0.05, iters=iters
+        )
 
     active = None
 
@@ -158,10 +180,8 @@ def cli(
 
         state = "waiting"
 
-        hand = None
-
-        anchor = np.eye(4)
-        robot_frame = np.eye(4)
+        anchors = {hand: np.eye(4) for hand in hands}
+        robot_frames = {hand: np.eye(4) for hand in hands}
 
         keepalive_task = asyncio.create_task(keepalive(websocket))
 
@@ -179,20 +199,24 @@ def cli(
                     state = "ready"
 
                 elif state == "ready" and event == "start" and active == None:
-                    if hand is None:
-                        if "right" in data:
-                            hand = "right"
-                        elif "left" in data:
-                            hand = "left"
+                    missing = []
+                    for hand in hands:
+                        if hand not in data:
+                            missing.append(hand)
 
-                    if hand not in data:
+                    if len(missing) > 0:
                         continue
 
                     state = "recording"
                     active = websocket
 
                 elif state == "recording" and active == websocket:
-                    if hand not in data:
+                    missing = []
+                    for hand in hands:
+                        if hand not in data:
+                            missing.append(hand)
+
+                    if len(missing) > 0:
                         continue
 
                     if event == "save":
@@ -204,39 +228,50 @@ def cli(
                 await websocket.send(json.dumps({"type": "state", "state": state}))
 
                 if event == "start":
-                    states = piper.read_states()
+                    states = robot.read_states()
 
-                    solver.set_qpos(states["qpos"])
-                    solver.set_qvel(states["qvel"])
+                    for hand, qpos, qvel in zip(
+                        hands, np.split(states["qpos"], 2), np.split(states["qvel"], 2)
+                    ):
+                        solver = solvers[hand]
+                        solver.set_qpos(qpos)
+                        solver.set_qvel(qvel)
 
-                    robot_frame = solver.forward()
+                        robot_frames[hand] = solver.forward()
 
-                    frame, _ = parse_pose(data["right"])
-                    anchor = to_robot_frame(frame)
+                        frame, _ = parse_pose(data[hand])
+                        anchors[hand] = to_robot_frame(frame)
 
                 elif event == "record":
-                    pose = data["right"]
+                    actions = []
+                    for hand in hands:
+                        pose = data[hand]
 
-                    frame, dframe = parse_pose(pose)
-                    frame = to_robot_frame(frame)
+                        frame, dframe = parse_pose(pose)
+                        frame = to_robot_frame(frame)
 
-                    if dframe[3, -1] == 1:
-                        dframe = to_robot_frame(dframe)
-                        vel = dframe[:3, -1]
-                    else:
-                        vel = None
+                        if dframe[3, -1] == 1:
+                            dframe = to_robot_frame(dframe)
+                            vel = dframe[:3, -1]
+                        else:
+                            vel = None
 
-                    frame[:3, -1] = frame[:3, -1] - anchor[:3, -1] + robot_frame[:3, -1]
-                    frame[:3, :3] = (
-                        robot_frame[:3, :3] @ anchor[:3, :3].T @ frame[:3, :3]
-                    )
+                        anchor = anchors[hand]
+                        robot_frame = robot_frames[hand]
 
-                    qpos = solver.inverse(frame, vel=vel, dt=data["delta"])
-                    trigger = data["right"]["trigger"]["value"]
+                        frame[:3, -1] = (
+                            frame[:3, -1] - anchor[:3, -1] + robot_frame[:3, -1]
+                        )
+                        frame[:3, :3] = (
+                            robot_frame[:3, :3] @ anchor[:3, :3].T @ frame[:3, :3]
+                        )
 
-                    actions = np.append(qpos, trigger)
+                        qpos = solver.inverse(frame, vel=vel, dt=data["delta"])
+                        trigger = data["right"]["trigger"]["value"]
 
-                    follower.append(actions, dt=data["delta"])
+                        actions.append(np.append(qpos, trigger))
+
+                    follower.append(np.concatenate(actions), dt=data["delta"])
 
                 elif event == "save":
                     follower.pause()
@@ -269,7 +304,25 @@ def cli(
 
     async def serve():
         async with await websockets.serve(handler, "0.0.0.0", port):
-            print(f"Server running on ws://0.0.0.0:{port}")
+            table = Table(show_header=False, box=box.MINIMAL)
+            table.add_row("Websocket", f"ws://localhost:{port}")
+
+            table.add_row("", "")
+
+            table.add_row("left can", left)
+            table.add_row("right can", right)
+
+            table.add_row("", "")
+            for key, index in cameras:
+                table.add_row(f"{key} camera", f"{index}")
+
+            print(
+                Panel(
+                    table,
+                    title=f"[bold]tinybc-record[/bold] [dim](listening *:{port})[/dim]",
+                    expand=False,
+                )
+            )
 
             await stop_request.wait()
 

@@ -7,8 +7,17 @@ from .base import Robot
 
 
 class Piper(Robot):
-    def __init__(self, can, name, *, hz: int = 100, kp: float = 20.0, kd: float = 0.8):
-        self.bus = AgilexBus(can, name=name, version="v189")
+    def __init__(
+        self,
+        can,
+        name,
+        version: str = "default",
+        *,
+        hz: int = 100,
+        kp: float = 20.0,
+        kd: float = 0.8,
+    ):
+        self.bus = AgilexBus(can, name=name, version=version)
         self.ee = AgilexGripper(self.bus)
 
         self.bus.connect()
