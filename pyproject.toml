@@ -9,23 +9,18 @@ dynamic = ["version"]
 requires-python = ">=3.12"
 dependencies = [
     "numpy",
-    "jax",
-    "flax",
-    "orbax",
-    "optax",
     "tyro",
-    "grain",
-    "rich",
-]
-
-[project.optional-dependencies]
-record = [
     "optree",
     "zarr>=3.2.0",
     "imagecodecs[all]",
     "opencv-python-headless",
+    "rich",
 ]
 
+[project.scripts]
+tinybc-xr-record = "tinybc.record.server:main"
+
+[project.optional-dependencies]
 xr = [
     "placo",
     "scipy",
@@ -37,8 +32,98 @@ piper = [
 
 dev = [
     "pytest",
+    "ruff",
+    "ty",
+    "mypy",
 ]
 
 all = [
-    "tinybc[record]"
+    "tinybc[xr]",
+    "tinybc[piper]"
 ]
+
+[tool.ruff]
+# Exclude a variety of commonly ignored directories.
+exclude = [
+    ".bzr",
+    ".direnv",
+    ".eggs",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".ipynb_checkpoints",
+    ".mypy_cache",
+    ".nox",
+    ".pants.d",
+    ".pyenv",
+    ".pytest_cache",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".tox",
+    ".venv",
+    ".vscode",
+    "__pypackages__",
+    "_build",
+    "buck-out",
+    "build",
+    "dist",
+    "node_modules",
+    "site-packages",
+    "venv",
+]
+
+# Same as Black.
+line-length = 88
+indent-width = 4
+
+# Assume Python 3.11
+target-version = "py311"
+
+[tool.ruff.lint]
+# select = [...]  # See the Default Rules page for the full listing.
+ignore = []
+
+# Allow fix for all enabled rules (when `--fix`) is provided.
+fixable = ["ALL"]
+unfixable = []
+
+# Allow unused variables when underscore-prefixed.
+dummy-variable-rgx = "^(_+|(_+[\\p{XID_Continue}]*[\\p{XID_Continue}--_]+?))$"
+
+[tool.ruff.format]
+# Like Black, use double quotes for strings.
+quote-style = "double"
+
+# Like Black, indent with spaces, rather than tabs.
+indent-style = "space"
+
+# Like Black, respect magic trailing commas.
+skip-magic-trailing-comma = false
+
+# Like Black, automatically detect the appropriate line ending.
+line-ending = "auto"
+
+# Enable auto-formatting of code examples in docstrings. Markdown,
+# reStructuredText code/literal blocks and doctests are all supported.
+#
+# This is currently disabled by default, but it is planned for this
+# to be opt-out in the future.
+docstring-code-format = false
+
+# Set the line length limit used when formatting code snippets in
+# docstrings.
+#
+# This only has an effect when the `docstring-code-format` setting is
+# enabled.
+docstring-code-line-length = "dynamic"
+
+[tool.ty.analysis]
+allowed-unresolved-imports = ["Boost.Python"]
+
+[tool.ty.environment]
+extra-paths = ["stubs"]
+python-version = "3.12"
+
+[tool.isort]
+known_third_party = ["tinybc"]

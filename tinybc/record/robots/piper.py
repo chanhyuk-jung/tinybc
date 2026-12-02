@@ -69,15 +69,23 @@ class Piper(Robot):
 
 class BimanualPiper(Robot):
     def __init__(
-        self, left, right, name, *, hz: int = 100, kp: float = 20.0, kd: float = 0.8
+        self,
+        left,
+        right,
+        name,
+        version: str = "default",
+        *,
+        hz: int = 100,
+        kp: float = 20.0,
+        kd: float = 0.8,
     ):
-        self.left_bus = AgilexBus(left, name=name, version="v189")
+        self.left_bus = AgilexBus(left, name=name, version=version)
         self.left_ee = AgilexGripper(self.left_bus)
 
         self.left_bus.connect()
         self.left_bus.enable_torque()
 
-        self.right_bus = AgilexBus(right, name=name, version="v189")
+        self.right_bus = AgilexBus(right, name=name, version=version)
         self.right_ee = AgilexGripper(self.right_bus)
 
         self.right_bus.connect()

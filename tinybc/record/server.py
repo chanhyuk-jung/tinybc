@@ -14,10 +14,10 @@ from scipy.spatial.transform import Rotation as R
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
-from tinybc.data import Array, Image, ZarrStore
-from tinybc.followers import Follower
-from tinybc.robots.piper import BimanualPiper, Piper
-from tinybc.robots.solvers import DynamicsSolver
+from .data import Array, Image, ZarrStore
+from .followers import Follower
+from .robots.piper import BimanualPiper, Piper
+from .robots.solvers import DynamicsSolver
 
 
 def to_robot_frame(m: NDArray) -> NDArray[np.float64]:
@@ -79,26 +79,18 @@ async def keepalive(websocket, ping_interval=20):
 def cli(
     urdf: str,
     task_frame: str,
-    cameras: list[tuple[str, int | str]],
     path: str,
     name: str,
     left: str | None = None,
     right: str | None = None,
+    cameras: list[tuple[str, int | str]] | None = None,
     control_hz: int = 100,
     iters: int = 1,
     default_record_hz: int = 30,
     port: int = 8765,
 ):
-    if left is None:
-        robot = Piper(right, name, hz=control_hz)
-
-    else:
-        robot = BimanualPiper(left, right, name, hz=control_hz)
-
-    follower = Follower(robot, hz=default_record_hz)
-
     if left is None and right is None:
-        raise ValueError
+        raise ValueError("no can bus channel received")
 
     hands = []
     if left is not None:
@@ -106,6 +98,16 @@ def cli(
 
     if right is not None:
         hands.append("right")
+
+    if len(hands) == 1:
+        robot = Piper(right, name, version="v189", hz=control_hz)
+    else:
+        robot = BimanualPiper(left, right, name, version="v189", hz=control_hz)
+
+    follower = Follower(robot, hz=default_record_hz)
+
+    if cameras is None:
+        cameras = []
 
     for key, index in cameras:
         follower.add_camera(key, index=index)
@@ -231,7 +233,9 @@ def cli(
                     states = robot.read_states()
 
                     for hand, qpos, qvel in zip(
-                        hands, np.split(states["qpos"], 2), np.split(states["qvel"], 2)
+                        hands,
+                        np.split(states["qpos"], len(hands)),
+                        np.split(states["qvel"], len(hands)),
                     ):
                         solver = solvers[hand]
                         solver.set_qpos(qpos)
@@ -266,8 +270,9 @@ def cli(
                             robot_frame[:3, :3] @ anchor[:3, :3].T @ frame[:3, :3]
                         )
 
+                        solver = solvers[hand]
                         qpos = solver.inverse(frame, vel=vel, dt=data["delta"])
-                        trigger = data["right"]["trigger"]["value"]
+                        trigger = data[hand]["trigger"]["value"]
 
                         actions.append(np.append(qpos, trigger))
 
@@ -334,7 +339,7 @@ def cli(
         stop_request.set()
 
 
-if __name__ == "__main__":
+def main():
     import tyro
 
     tyro.cli(cli)
