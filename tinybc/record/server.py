@@ -85,7 +85,7 @@ def cli(
     right: str | None = None,
     cameras: list[tuple[str, int | str]] | None = None,
     control_hz: int = 100,
-    iters: int = 1,
+    iters: int = 4,
     default_record_hz: int = 30,
     port: int = 8765,
 ):
@@ -315,10 +315,13 @@ def cli(
 
             table.add_row("", "")
 
-            table.add_row("left can", left)
+            if left is not None:
+                table.add_row("left can", left)
             table.add_row("right can", right)
 
-            table.add_row("", "")
+            if len(cameras) > 0:
+                table.add_row("", "")
+
             for key, index in cameras:
                 table.add_row(f"{key} camera", f"{index}")
 
@@ -334,6 +337,7 @@ def cli(
 
     try:
         asyncio.run(serve())
+
     except KeyboardInterrupt:
         follower.stop_thread()
 
