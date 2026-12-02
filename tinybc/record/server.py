@@ -89,9 +89,6 @@ def cli(
     default_record_hz: int = 30,
     port: int = 8765,
 ):
-    if left is None and right is None:
-        raise ValueError("no can bus channel received")
-
     hands = []
     if left is not None:
         hands.append("left")
@@ -99,8 +96,12 @@ def cli(
     if right is not None:
         hands.append("right")
 
-    if len(hands) == 1:
+    if len(hands) == 0:
+        raise ValueError("no can bus channel received")
+
+    elif len(hands) == 1:
         robot = Piper(right, name, version="v189", hz=control_hz)
+
     else:
         robot = BimanualPiper(left, right, name, version="v189", hz=control_hz)
 
