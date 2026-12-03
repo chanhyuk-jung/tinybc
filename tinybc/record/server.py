@@ -6,7 +6,6 @@ from collections import deque
 import numpy as np
 import websockets
 from imagecodecs.zarr import Jpeg
-from numpy.typing import NDArray
 from rich import box, print
 from rich.panel import Panel
 from rich.table import Table
@@ -14,55 +13,46 @@ from scipy.spatial.transform import Rotation as R
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
-from .data import Array, Image, ZarrStore
+from ..data import Array, Image, ZarrStore
 from .followers import Follower
 from .robots.piper import BimanualPiper, Piper
 from .robots.solvers import DynamicsSolver
-
-
-def to_robot_frame(m: NDArray) -> NDArray[np.float64]:
-    x, y, z = m[:3, -1]
-    m[:3, -1] = np.array([-z, -x, y])
-
-    A = np.array(
-        [
-            [0, -1, 0],
-            [-1, 0, 0],
-            [0, 0, -1],
-        ]
-    ).T
-
-    m[:3, :3] = A.T @ m[:3, :3] @ A
-
-    return m
-
-
-def inverse_frame(m):
-    r = m[:3, :3]
-    t = m[:3, -1]
-
-    m[:3, -1] = -r.T @ t
-    m[:3, :3] = r.T
-
-    return m
 
 
 def parse_pose(pose):
     position = pose["position"]
     quaternion = pose["quaternion"]
 
-    frame = np.eye(4)
-    frame[:3, -1] = position
-    frame[:3, :3] = R.from_quat(quaternion).as_matrix()
+    T = np.eye(4)
 
-    dframe = np.zeros((4, 4))
+    T[:3, :3] = R.from_quat(quaternion).as_matrix()
+    T[:3, -1] = position
+
+    M = np.eye(4)
+    M[-1, -1] = 1
+
+    M[1, 0] = -1
+    M[0, 1] = -1
+    M[2, 2] = -1
+
+    dT = np.zeros((4, 4))
 
     if "velocity" in pose:
-        dframe[:3, -1] = pose["velocity"]
-        dframe[3, -1] = 1
+        dT[:3, -1] = pose["velocity"]
 
     if "angular_velocity" in pose:
-        dframe[:3, :3] = R.from_euler("xyz", pose["angular_velocity"]).as_matrix()
+        dT[:3, :3] = R.from_euler("xyz", pose["angular_velocity"]).as_matrix()
+
+    M_inv = M.copy()
+
+    r = M_inv[:3, :3]
+    t = M_inv[:3, -1]
+
+    M_inv[:3, -1] = -r.T @ t
+    M_inv[:3, :3] = r.T
+
+    frame = M_inv @ T @ M
+    dframe = M_inv @ dT @ M
 
     return frame, dframe
 
@@ -238,41 +228,32 @@ def cli(
                         np.split(states["qpos"], len(hands)),
                         np.split(states["qvel"], len(hands)),
                     ):
-                        solver = solvers[hand]
-                        solver.set_qpos(qpos)
-                        solver.set_qvel(qvel)
+                        anchors[hand], _ = parse_pose(data[hand])
 
-                        robot_frames[hand] = solver.forward()
+                        solvers[hand].set_qpos(qpos)
+                        solvers[hand].set_qvel(qvel)
 
-                        frame, _ = parse_pose(data[hand])
-                        anchors[hand] = to_robot_frame(frame)
+                        robot_frames[hand] = solvers[hand].forward()
 
                 elif event == "record":
                     actions = []
+
                     for hand in hands:
-                        pose = data[hand]
+                        frame, dframe = parse_pose(data[hand])
 
-                        frame, dframe = parse_pose(pose)
-                        frame = to_robot_frame(frame)
-
-                        if dframe[3, -1] == 1:
-                            dframe = to_robot_frame(dframe)
-                            vel = dframe[:3, -1]
-                        else:
-                            vel = None
+                        vel = dframe[:3, -1]
 
                         anchor = anchors[hand]
                         robot_frame = robot_frames[hand]
 
-                        frame[:3, -1] = (
-                            frame[:3, -1] - anchor[:3, -1] + robot_frame[:3, -1]
+                        frame[:3, -1] = robot_frame[:3, -1] + (
+                            frame[:3, -1] - anchor[:3, -1]
                         )
-                        frame[:3, :3] = (
-                            robot_frame[:3, :3] @ anchor[:3, :3].T @ frame[:3, :3]
+                        frame[:3, :3] = robot_frame[:3, :3] @ (
+                            anchor[:3, :3].T @ frame[:3, :3]
                         )
 
-                        solver = solvers[hand]
-                        qpos = solver.inverse(frame, vel=vel, dt=data["delta"])
+                        qpos = solvers[hand].inverse(frame, vel=vel, dt=data["delta"])
                         trigger = data[hand]["trigger"]["value"]
 
                         actions.append(np.append(qpos, trigger))
