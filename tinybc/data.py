@@ -176,6 +176,8 @@ class ZarrStore(Store):
 
                 self.length += x.shape[0]
 
+        self.mark()
+
     @property
     def episode_ends(self):
         ends = cast(list[int], self.group.attrs["episode_ends"])

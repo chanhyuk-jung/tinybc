@@ -5,7 +5,6 @@ from collections import deque
 
 import numpy as np
 import websockets
-from imagecodecs.zarr import Jpeg
 from rich import box, print
 from rich.panel import Panel
 from rich.table import Table
@@ -28,33 +27,42 @@ def parse_pose(pose):
     T[:3, :3] = R.from_quat(quaternion).as_matrix()
     T[:3, -1] = position
 
+    dT = np.eye(4)
+
+    dT[:3, -1] = pose.get("velocity", None)
+
+    omega = pose.get("angular_velocity", None)
+    dT[:3, :3] = R.from_euler("xyz", omega).as_matrix()
+
+    return T, dT
+
+
+def inverse_frame(T):
+    T_inv = np.eye(4)
+
+    r = T[:3, :3]
+    t = T[:3, -1]
+
+    T_inv[:3, -1] = -r.T @ t
+    T_inv[:3, :3] = r.T
+
+    return T_inv
+
+
+def to_robot(T):
     M = np.eye(4)
-    M[-1, -1] = 1
 
-    M[1, 0] = -1
-    M[0, 1] = -1
-    M[2, 2] = -1
+    M[:3, 0] = [0, -1, 0]
+    M[:3, 1] = [-1, 0, 0]
+    M[:3, 2] = [0, 0, -1]
 
-    dT = np.zeros((4, 4))
+    return inverse_frame(M) @ T @ M
 
-    if "velocity" in pose:
-        dT[:3, -1] = pose["velocity"]
 
-    if "angular_velocity" in pose:
-        dT[:3, :3] = R.from_euler("xyz", pose["angular_velocity"]).as_matrix()
-
-    M_inv = M.copy()
-
-    r = M_inv[:3, :3]
-    t = M_inv[:3, -1]
-
-    M_inv[:3, -1] = -r.T @ t
-    M_inv[:3, :3] = r.T
-
-    frame = M_inv @ T @ M
-    dframe = M_inv @ dT @ M
-
-    return frame, dframe
+def split_frame(T):
+    r = T[:3, :3]
+    p = T[:3, -1]
+    return r, p
 
 
 async def keepalive(websocket, ping_interval=20):
@@ -126,9 +134,8 @@ def cli(
         images = {}
         for key, _ in cameras:
             images[key] = Image(
-                (480, 640, 3),
+                (1080, 1920, 3),
                 np.uint8,
-                serializer=Jpeg(level=95),
                 shards=(64,),
             )
 
@@ -223,15 +230,16 @@ def cli(
                 if event == "start":
                     states = robot.read_states()
 
-                    for hand, qpos, qvel in zip(
+                    for hand, qpos in zip(
                         hands,
-                        np.split(states["qpos"], len(hands)),
-                        np.split(states["qvel"], len(hands)),
+                        np.split(np.zeros_like(states["qpos"]), len(hands)),
                     ):
-                        anchors[hand], _ = parse_pose(data[hand])
+                        frame, _ = parse_pose(data[hand])
+
+                        frame[:3, :3] = np.eye(3)
+                        anchors[hand] = frame
 
                         solvers[hand].set_qpos(qpos)
-                        solvers[hand].set_qvel(qvel)
 
                         robot_frames[hand] = solvers[hand].forward()
 
@@ -239,19 +247,18 @@ def cli(
                     actions = []
 
                     for hand in hands:
-                        frame, dframe = parse_pose(data[hand])
+                        frame, twist = parse_pose(data[hand])
 
-                        vel = dframe[:3, -1]
+                        frame = inverse_frame(anchors[hand]) @ frame
+                        frame = to_robot(frame)
 
-                        anchor = anchors[hand]
-                        robot_frame = robot_frames[hand]
+                        frame = robot_frames[hand] @ frame
 
-                        frame[:3, -1] = robot_frame[:3, -1] + (
-                            frame[:3, -1] - anchor[:3, -1]
-                        )
-                        frame[:3, :3] = robot_frame[:3, :3] @ (
-                            anchor[:3, :3].T @ frame[:3, :3]
-                        )
+                        twist = to_robot(twist)
+                        vel = twist[:3, -1]
+
+                        if np.isnan(vel).any():
+                            vel = None
 
                         qpos = solvers[hand].inverse(frame, vel=vel, dt=data["delta"])
                         trigger = data[hand]["trigger"]["value"]

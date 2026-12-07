@@ -5,8 +5,10 @@ from threading import Event, Lock, Thread
 import cv2
 
 
-def open_camera(index, fps=30, width=640, height=480, warmup_s=1):
-    cap = cv2.VideoCapture(index)
+def open_camera(
+    index, backend=cv2.CAP_V4L2, fps=30, width=1920, height=1080, warmup_s=1
+):
+    cap = cv2.VideoCapture(index, backend)
     success = cap.set(cv2.CAP_PROP_FPS, float(fps))
     actual_fps = cap.get(cv2.CAP_PROP_FPS)
 
@@ -14,7 +16,7 @@ def open_camera(index, fps=30, width=640, height=480, warmup_s=1):
         raise RuntimeError(f"failed to set fps={fps} ({actual_fps=}).")
 
     width_success = cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(width))
-    height_success = cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(height))
+    height_success = cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(height))
 
     actual_width = round(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     if not width_success or width != actual_width:

@@ -13,7 +13,6 @@ dependencies = [
     "optree",
     "zarr>=3.2.0",
     "imagecodecs[all]",
-    "opencv-python-headless",
     "rich",
 ]
 
@@ -21,6 +20,10 @@ dependencies = [
 tinybc-xr-record = "tinybc.record.server:main"
 
 [project.optional-dependencies]
+record = [
+    "opencv-python-headless",
+    "cv2-enumerate-cameras",
+]
 xr = [
     "placo",
     "scipy",

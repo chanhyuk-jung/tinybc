@@ -106,8 +106,8 @@ class BimanualPiper(Robot):
         left_qpos = np.append(joints.position, gripper.width)
         left_qvel = np.append(joints.velocity, gripper.force)
 
-        joints = self.left_bus.read_joints()
-        gripper = self.left_ee.read_gripper()
+        joints = self.right_bus.read_joints()
+        gripper = self.right_ee.read_gripper()
 
         right_qpos = np.append(joints.position, gripper.width)
         right_qvel = np.append(joints.velocity, gripper.force)
